@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""Добавление тома в журнал учета пассажиров."""
+
+import argparse
+import itertools
+import mimetypes
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[2]
+PASSANGERS_DIR = ROOT / "passangers"
+LOGBOOK_DIR = ROOT / "logbook"
+
+ALLOWED_MIME_PREFIXES = ("audio/", "video/")
+
+ALLOWED_MIME_TYPES = {
+    "image/jpeg",
+    "image/png",
+    "application/pdf",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/epub+zip",
+    "application/x-fictionbook+xml",
+    "application/x-iso9660-image",
+    "application/x-cd-image",
+    "application/x-qemu-disk",
+    "application/x-raw-disk-image",
+    "application/x-vmdk",
+    "application/x-virtualbox-vdi",
+    "application/x-virtualbox-vhd",
+}
+
+# Расширения, для которых MIME-тип, определяемый file(1), нестабилен
+# или неоднозначен.
+ALLOWED_EXTENSIONS = {
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".pdf",
+    ".doc",
+    ".docx",
+    ".xls",
+    ".xlsx",
+    ".xlsm",
+    ".epub",
+    ".fb2",
+    ".iso",
+    ".qcow2",
+    ".vmdk",
+    ".vdi",
+    ".vhd",
+    ".vhdx",
+    ".ova",
+    ".ovf",
+    ".img",
+    ".raw",
+}
+
+NUMBER_RE = re.compile(r"(\d+)")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="addvolume",
+        description="Добавить том в журнал учета пассажиров и бортовой журнал.",
+    )
+    parser.add_argument(
+        "--section",
+        required=True,
+        help="номер раздела журнала из трех цифр, например 001",
+    )
+    parser.add_argument(
+        "--source",
+        required=True,
+        help="каталог смонтированного тома",
+    )
+    parser.add_argument(
+        "--description",
+        required=True,
+        help="краткое описание содержимого тома",
+    )
+    return parser
+
+
+def parse_args():
+    return build_parser().parse_args()
+
+
+def section_dir(section: str) -> Path:
+    return PASSANGERS_DIR.joinpath(*section)
+
+
+def section_title(section: str, directory: Path) -> str:
+    readme = directory / "README.md"
+    if not readme.is_file():
+        raise ValueError(f"В разделе отсутствует README.md: {readme}")
+    for line in readme.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            return line.lstrip("#").strip()
+    return section
+
+
+def detect_mime(path: Path) -> str:
+    try:
+        result = subprocess.run(
+            ["file", "--mime-type", "-b", "--", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip().splitlines()[0].strip().lower()
+    except OSError:
+        pass
+    mime, _ = mimetypes.guess_type(str(path))
+    return (mime or "").lower()
+
+
+def is_allowed(path: Path) -> bool:
+    mime = detect_mime(path)
+    if mime.startswith(ALLOWED_MIME_PREFIXES):
+        return True
+    if mime in ALLOWED_MIME_TYPES:
+        return True
+    return path.suffix.lower() in ALLOWED_EXTENSIONS
+
+
+def collect_files(source: Path) -> list[str]:
+    files = []
+    for dirpath, dirnames, filenames in os.walk(source):
+        dirnames.sort()
+        for filename in sorted(filenames):
+            path = Path(dirpath) / filename
+            if not path.is_file():
+                continue
+            if is_allowed(path):
+                files.append(path.relative_to(source).as_posix())
+    return sorted(files)
+
+
+def split_numbered(name: str):
+    parts = NUMBER_RE.split(name)
+    literals = parts[0::2]
+    numbers = parts[1::2]
+    return tuple(literals), tuple(len(number) for number in numbers), tuple(int(number) for number in numbers)
+
+
+def format_column(values: list[str]) -> str:
+    ordered = sorted(values, key=lambda item: int(item))
+    numbers = [int(item) for item in ordered]
+    if len(ordered) == 1:
+        return ordered[0]
+    if len(ordered) >= 3:
+        return f"[{ordered[0]},...,{ordered[-1]}]"
+    if numbers[0] + 1 == numbers[1]:
+        return f"[{ordered[0]} ... {ordered[-1]}]"
+    return f"[{ordered[0]},{ordered[1]}]"
+
+
+def group_numbered(items: list[tuple[str, object]]):
+    """Сгруппировать имена с одинаковой числовой структурой.
+
+    items: [(имя, полезная нагрузка)]. Возвращает [(шаблон, [нагрузки])].
+    Группировка выполняется только для полного декартова произведения
+    числовых значений, чтобы шаблон не описывал лишние файлы.
+    """
+    buckets = {}
+    for name, payload in items:
+        literals, widths, numbers = split_numbered(name)
+        key = (literals, widths)
+        buckets.setdefault(key, []).append((name, payload, numbers))
+
+    result = []
+    for (literals, _widths), bucket in buckets.items():
+        if len(bucket) == 1:
+            result.append((bucket[0][0], [bucket[0][1]]))
+            continue
+
+        if not literals[0] and len(literals) > 1:
+            pass
+        token_count = len(bucket[0][2])
+        value_sets = []
+        for index in range(token_count):
+            values = {entry[2][index] for entry in bucket}
+            value_sets.append(sorted(values))
+
+        expected = 1
+        for values in value_sets:
+            expected *= len(values)
+        actual_tuples = {entry[2] for entry in bucket}
+        if expected != len(actual_tuples):
+            # Числа связаны между собой: описываем имена по отдельности.
+            for name, payload, _numbers in bucket:
+                result.append((name, [payload]))
+            continue
+
+        # Восстанавливаем исходные строки с ведущими нулями.
+        display_values = []
+        for index in range(token_count):
+            mapping = {}
+            for name, _payload, numbers in bucket:
+                parts = NUMBER_RE.split(name)[1::2]
+                mapping.setdefault(numbers[index], parts[index])
+            display_values.append(mapping)
+
+        varying = [len(values) > 1 for values in value_sets]
+        if not any(varying):
+            # Имена совпали бы полностью — такого быть не должно.
+            for name, payload, _numbers in bucket:
+                result.append((name, [payload]))
+            continue
+
+        template_parts = [literals[0]]
+        for index in range(token_count):
+            if len(value_sets[index]) == 1:
+                only = value_sets[index][0]
+                template_parts.append(display_values[index][only])
+            else:
+                reprs = [display_values[index][value] for value in value_sets[index]]
+                template_parts.append(format_column(reprs))
+            template_parts.append(literals[index + 1])
+        template = "".join(template_parts)
+        result.append((template, [entry[1] for entry in bucket]))
+
+    result.sort(key=lambda item: item[0])
+    return result
+
+
+def compress_tree(files: list[str], prefix: str = "") -> list[str]:
+    direct_files = []
+    child_dirs = {}
+    for rel in files:
+        if "/" in rel:
+            head, rest = rel.split("/", 1)
+            child_dirs.setdefault(head, []).append(rest)
+        else:
+            direct_files.append(rel)
+
+    lines = []
+
+    for template, _payloads in group_numbered([(name, name) for name in direct_files]):
+        lines.append(template)
+
+    # Сначала вычисляем содержимое каждого подкаталога.
+    dir_contents = {
+        name: compress_tree(children, prefix)
+        for name, children in child_dirs.items()
+    }
+
+    # Подкаталоги объединяем только если их содержимое полностью совпадает.
+    by_content = {}
+    for name, content in dir_contents.items():
+        by_content.setdefault(tuple(content), []).append((name, content))
+
+    for _content_key, entries in by_content.items():
+        names = [name for name, _content in entries]
+        content = entries[0][1]
+        grouped = group_numbered([(name, content) for name in names])
+        for template, contents in grouped:
+            for line in contents[0]:
+                lines.append(f"{template}/{line}")
+
+    lines.sort()
+    return lines
+
+
+def next_volume_number(volumes_dir: Path, section: str) -> int:
+    pattern = re.compile(rf"^{re.escape(section)}(\d{{6}})\.md$")
+    maximum = 0
+    if volumes_dir.is_dir():
+        for entry in volumes_dir.iterdir():
+            if not entry.is_file():
+                continue
+            match = pattern.match(entry.name)
+            if match:
+                maximum = max(maximum, int(match.group(1)))
+    return maximum + 1
+
+
+def write_volume(
+    volume_path: Path,
+    volume_name: str,
+    category: str,
+    created_at: str,
+    description: str,
+    files: list[str],
+):
+    content = (
+        f"# {volume_name}\n\n"
+        f"- Раздел: {category}\n"
+        f"- Дата создания записи: {created_at}\n"
+        f"- Описание: {description}\n\n"
+        "## Файлы\n\n"
+    )
+    content += "\n".join(f"- {line}" for line in files)
+    content += "\n"
+    volume_path.write_text(content, encoding="utf-8")
+
+
+def add_logbook_entry(created_at: str, category: str, volume_name: str):
+    moment = datetime.strptime(created_at, "%Y-%m-%d %H:%M:%S")
+    year = moment.strftime("%Y")
+    year_month = moment.strftime("%Y-%m")
+    day = moment.strftime("%Y-%m-%d")
+    day_dir = LOGBOOK_DIR / year / year_month
+    day_dir.mkdir(parents=True, exist_ok=True)
+    day_file = day_dir / f"{day}.md"
+    row = f"| {created_at} | {category} | {volume_name} |\n"
+
+    if day_file.exists():
+        existing = day_file.read_text(encoding="utf-8")
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        if "| --- |" not in existing and "|---|" not in existing:
+            existing += (
+                "\n| Дата и время | Категория | Том |\n"
+                "| --- | --- | --- |\n"
+            )
+        day_file.write_text(existing + row, encoding="utf-8")
+    else:
+        content = (
+            f"# {day}\n\n"
+            "| Дата и время | Категория | Том |\n"
+            "| --- | --- | --- |\n"
+            f"{row}"
+        )
+        day_file.write_text(content, encoding="utf-8")
+
+
+def main() -> int:
+    if len(sys.argv) == 1:
+        build_parser().print_help()
+        return 0
+
+    args = parse_args()
+
+    section = args.section.strip()
+    if not re.fullmatch(r"\d{3}", section):
+        print("Ошибка: --section должен состоять из трех цифр, например 001", file=sys.stderr)
+        return 1
+
+    directory = section_dir(section)
+    if not directory.is_dir():
+        print(f"Ошибка: раздел не найден: {directory}", file=sys.stderr)
+        return 1
+
+    source = Path(args.source).expanduser()
+    if not source.is_dir():
+        print(f"Ошибка: каталог тома не найден: {source}", file=sys.stderr)
+        return 1
+
+    description = args.description.strip()
+    if not description:
+        print("Ошибка: --description не может быть пустым", file=sys.stderr)
+        return 1
+
+    try:
+        category = section_title(section, directory)
+    except ValueError as error:
+        print(f"Ошибка: {error}", file=sys.stderr)
+        return 1
+
+    raw_files = collect_files(source)
+    if not raw_files:
+        print("Ошибка: в томе не найдено учитываемых файлов", file=sys.stderr)
+        return 1
+
+    grouped_files = compress_tree(raw_files)
+    volumes_dir = directory / "volumes"
+    number = next_volume_number(volumes_dir, section)
+    volume_name = f"{section}{number:06d}"
+    volume_path = volumes_dir / f"{volume_name}.md"
+    created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    volumes_dir.mkdir(parents=True, exist_ok=True)
+    write_volume(
+        volume_path,
+        volume_name,
+        category,
+        created_at,
+        description,
+        grouped_files,
+    )
+    add_logbook_entry(created_at, category, volume_name)
+
+    print(f"Создана запись тома: {volume_path}")
+    print(f"Добавлена запись в бортовой журнал за {created_at[:10]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
